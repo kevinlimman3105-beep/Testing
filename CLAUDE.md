@@ -91,5 +91,15 @@ Waktu `segments` = detik di video sumber. Waktu efek (`zooms`, `shakes`,
 - File Drive > 10 MB: unduh langsung lewat
   `https://drive.usercontent.google.com/download?id=ID&export=download&confirm=t`.
 
+### Mode halus (default `style.smooth: true`)
+
+- Zoom memakai kurva smoothstep (`0,35 dtk` masuk, `0,45 dtk` keluar)
+- Zoom otomatis jatuh di kata yang ditekankan (awal kalimat setelah
+  jeda, kata panjang, `?`/`!`), jaraknya tidak seragam (4–9 dtk)
+- Jump cut di dalam satu segmen: framing selang-seling 100%/106%
+- Dorongan kamera pelan `style.drift` (default 0.025) per potongan
+- Flash = dip putih lembut, guncang meredam, hook/CTA memudar
+- `style.smooth: false` mengembalikan gaya "punchy" lama
+
 Aturan rasa: setiap efek harus punya alasan; per 30 dtk maksimal 2–4 zoom,
 1 shake, 1 flash, 3 SFX. Hard cut adalah default.

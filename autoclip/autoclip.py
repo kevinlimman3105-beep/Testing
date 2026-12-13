@@ -208,6 +208,42 @@ def piece_layout(video, pieces, layout, vw, vh):
     return res
 
 
+# --------------------------------------------------------------- easing
+def ease(x, smooth=True):
+    """clip(x,0,1), dihaluskan smoothstep agar gerak tidak patah."""
+    c = f"clip({x},0,1)"
+    return f"({c}*{c}*(3-2*{c}))" if smooth else c
+
+
+def emphasis_zooms(words, dur):
+    """Zoom di kata yang ditekankan: awal kalimat setelah jeda,
+    kata panjang, atau tanda seru/tanya. Jarak 4-9 dtk, tidak seragam."""
+    cands = []
+    for i, w in enumerate(words):
+        gap = w.get("gap", w["s"] - words[i - 1]["e"] if i else 0)
+        txt = w["w"].strip()
+        score = (2 if gap > 0.35 else 0) + (1 if len(txt) >= 6 else 0) + \
+            (2 if txt[-1:] in "!?" else 0)
+        if 2.0 < w["s"] < dur - 2.5 and score >= 2:
+            cands.append((score, w["s"]))
+    out, last = [], -99.0
+    for k, (sc, t) in enumerate(sorted(cands, key=lambda c: c[1])):
+        need = 4.0 + (k % 3) * 1.7      # 4,0 / 5,7 / 7,4 dtk
+        if t - last >= need:
+            out.append({"t": t - 0.1, "dur": 1.6 + (k % 2) * 0.8,
+                        "scale": (1.08, 1.13, 1.1)[len(out) % 3]})
+            last = t
+    # isi rentang sepi > 9 dtk dengan kata terpanjang di rentang itu
+    marks = [1.5] + [z["t"] for z in out] + [dur - 2.5]
+    for a_, b_ in zip(marks, marks[1:]):
+        if b_ - a_ > 9:
+            pool = [w for w in words if a_ + 3.5 < w["s"] < b_ - 3.5]
+            if pool:
+                w = max(pool, key=lambda x: len(x["w"].strip(".,?!")))
+                out.append({"t": w["s"] - 0.1, "dur": 2.0, "scale": 1.09})
+    return sorted(out, key=lambda z: z["t"])
+
+
 # ------------------------------------------------------------------ ASS
 def ass_color_esc(t):
     return t.replace("{", "(").replace("}", ")").replace("\\", "/")
@@ -267,14 +303,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     elif clip.get("hook"):
         hd = float(clip.get("hook_duration", 3.2))
         ev.append(("2", 0.0, min(hd, dur), "Hook",
-                   pop + hook_text(clip["hook"], kws)))
+                   r"{\fad(0,200)}" + pop + hook_text(clip["hook"], kws)))
     cta = clip.get("cta")
     if cta:   # ajakan di akhir klip (mis. keranjang kuning)
         cd = float(cta.get("dur", 4.0))
         bounce = (r"{\fscx60\fscy60\t(0,160,\fscx108\fscy108)"
                   r"\t(160,260,\fscx100\fscy100)}")
         ev.append(("4", max(dur - cd, 0), dur, "CTA",
-                   bounce + ass_color_esc(cta["text"]).upper()
+                   r"{\fad(120,0)}" + bounce + ass_color_esc(cta["text"]).upper()
                    .replace("\n", r"\N")))
     for b in clip.get("big_text", []):   # teks besar tengah (reaksi)
         ev.append(("3", b["t"], b["t"] + b.get("dur", 1.0), "Big",
@@ -307,7 +343,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     t = ass_color_esc(x["w"]).upper()
                     if j == i:
                         t = (r"{\c" + acc +
-                             r"\fscx112\fscy112\t(0,90,\fscx100\fscy100)}" +
+                             r"\fscx106\fscy106\t(0,120,\fscx100\fscy100)}" +
                              t + r"{\c&H00FFFFFF&\fscx100\fscy100}")
                     parts.append(t)
                 ev.append(("1", s, e, "Cap", " ".join(parts)))
@@ -352,10 +388,14 @@ def render_clip(plan, clip, idx, words, out_dir, work):
 
     # kata pada timeline hasil
     words_out = []
+    prev_e = None
     for w in words:
         a, b = mapf(w["s"]), mapf(w["e"])
         if a is not None and b is not None and b > a:
-            words_out.append({"w": w["w"], "s": a, "e": b})
+            # jeda diukur di sumber (sebelum jeda dipotong)
+            gap = w["s"] - prev_e if prev_e is not None else 0
+            words_out.append({"w": w["w"], "s": a, "e": b, "gap": gap})
+        prev_e = w["e"]
     for fx in clip.get("fix_words", {}).items():   # koreksi nama/istilah
         for w in words_out:
             if w["w"].strip(".,?!").lower() == fx[0].lower():
@@ -370,13 +410,7 @@ def render_clip(plan, clip, idx, words, out_dir, work):
                     sys.exit(f"{key} src={e['src']} di luar segmen klip")
     zooms = list(clip.get("zooms", []))
     if not zooms and clip.get("auto_zoom", True) and words_out:
-        t, k = 2.5, 0
-        while t < dur - 2:
-            w = min(words_out, key=lambda x: abs(x["s"] - t))
-            zooms.append({"t": w["s"], "dur": 1.8,
-                          "scale": 1.14 if k % 2 == 0 else 1.09})
-            t = w["s"] + 5.5
-            k += 1
+        zooms = emphasis_zooms(words_out, dur)
     shakes = clip.get("shakes", [])
     flashes = list(clip.get("flashes", []))
     if clip.get("flash_on_jumps", True) and len(segs) > 1:
@@ -385,11 +419,36 @@ def render_clip(plan, clip, idx, words, out_dir, work):
             ot = mapf(float(sg["start"]))
             if ot is not None:
                 flashes.append(ot)
-    zterms = [f"{z.get('scale', 1.15) - 1:.3f}*clip((t-{z['t']:.2f})/0.12,0,1)"
-              f"*clip(({z['t'] + z.get('dur', 1.5):.2f}-t)/0.25,0,1)"
+    smooth = style.get("smooth", True)
+    rin, rout = (0.35, 0.45) if smooth else (0.12, 0.25)
+    zterms = [f"{z.get('scale', 1.15) - 1:.3f}*"
+              + ease(f"(t-{z['t']:.2f})/{rin}", smooth) + "*"
+              + ease(f"({z['t'] + z.get('dur', 1.5):.2f}-t)/{rout}", smooth)
               for z in zooms]
-    zterms += [f"0.07*between(t,{s['t'] - 0.05:.2f},{s['t'] + s.get('dur', 0.4) + 0.05:.2f})"
+    zterms += [(f"0.06*" + ease(f"(t-{s['t'] - 0.1:.2f})/0.1", smooth) + "*"
+                + ease(f"({s['t'] + s.get('dur', 0.4) + 0.25:.2f}-t)/0.25", smooth))
+               if smooth else
+               f"0.07*between(t,{s['t'] - 0.05:.2f},{s['t'] + s.get('dur', 0.4) + 0.05:.2f})"
                for s in shakes]
+    # jump cut di dalam satu segmen: selang-seling framing 100%/106%
+    # (cara editor menyamarkan potongan jeda) + dorongan kamera pelan
+    if smooth:
+        offs, acc = [], 0.0
+        for a_, b_ in pieces:
+            offs.append((acc, acc + b_ - a_))
+            acc += b_ - a_
+        seg_of = [next((k for k, sg in enumerate(segs)
+                        if sg["start"] - 0.2 <= a_ <= sg["end"]), 0)
+                  for a_, _ in pieces]
+        alt, prev = 0, None
+        for (o0, o1), sg in zip(offs, seg_of):
+            alt = alt + 1 if sg == prev else 0
+            prev = sg
+            if len(pieces) <= 60:
+                push = float(style.get("drift", 0.025))
+                zterms.append(f"between(t,{o0:.3f},{o1:.3f})*("
+                              f"{0.06 if alt % 2 else 0}+"
+                              f"{push}*(t-{o0:.3f})/{max(o1 - o0, 0.1):.3f})")
     Z = "(1+" + "+".join(zterms) + ")" if zterms else "1"
     shk = "+".join(f"between(t,{s['t']:.2f},{s['t'] + s.get('dur', 0.4):.2f})"
                    for s in shakes) or "0"
@@ -415,8 +474,8 @@ def render_clip(plan, clip, idx, words, out_dir, work):
                       f"(W-w)/2:(H-h)/2,setsar=1[v{i}]")
         if has_a:
             fc.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},"
-                      f"asetpts=PTS-STARTPTS,afade=t=in:d=0.02,"
-                      f"afade=t=out:st={max(e - s - 0.03, 0):.3f}:d=0.03[a{i}x]")
+                      f"asetpts=PTS-STARTPTS,afade=t=in:d=0.04,"
+                      f"afade=t=out:st={max(e - s - 0.05, 0):.3f}:d=0.05[a{i}x]")
         else:
             fc.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{e - s:.3f}[a{i}x]")
     n = len(pieces)
@@ -426,6 +485,13 @@ def render_clip(plan, clip, idx, words, out_dir, work):
     post = [f"scale=w='trunc({W}*{Z}/2)*2':h='trunc({H}*{Z}/2)*2':eval=frame",
             f"crop={W}:{H}:x='clip((iw-{W})/2+28*sin(t*47)*({shk}),0,iw-{W})'"
             f":y='clip((ih-{H})/2+28*cos(t*53)*({shk}),0,ih-{H})'"]
+    if smooth:   # guncang meredam, bukan getar konstan
+        damp = "+".join(
+            f"between(t,{s['t']:.2f},{s['t'] + s.get('dur', 0.4):.2f})"
+            f"*exp(-6*(t-{s['t']:.2f}))" for s in shakes) or "0"
+        post[1] = (f"crop={W}:{H}:x='clip((iw-{W})/2+30*sin(t*31)*({damp}),"
+                   f"0,iw-{W})':y='clip((ih-{H})/2+22*cos(t*37)*({damp}),"
+                   f"0,ih-{H})'")
     grade = style.get("grade", "vivid")
     if grade == "vivid":
         post.append("eq=contrast=1.06:saturation=1.15,unsharp=5:5:0.5")
@@ -433,8 +499,12 @@ def render_clip(plan, clip, idx, words, out_dir, work):
         post.append("eq=contrast=1.1:saturation=0.9:brightness=-0.03,"
                     "vignette=PI/5")
     if flashes:
-        fl = "+".join(f"0.55*between(t,{t - 0.02:.2f},{t + 0.09:.2f})"
-                      for t in flashes)
+        if smooth:
+            fl = "+".join(f"0.32*max(0,1-abs(t-{t:.2f})/0.13)"
+                          for t in flashes)
+        else:
+            fl = "+".join(f"0.55*between(t,{t - 0.02:.2f},{t + 0.09:.2f})"
+                          for t in flashes)
         post.append(f"eq=brightness='{fl}':eval=frame")
     gl = clip.get("glitch")
     if gl is not None:
