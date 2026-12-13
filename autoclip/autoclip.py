@@ -227,6 +227,10 @@ def write_ass(path, clip, words_out, dur, style):
     font = style.get("font", FONT)
     csize = int(style.get("caption_size", 92))
     cy = int(style.get("caption_margin_v", 620))
+    hsize = int(style.get("hook_size", 90))
+    hy = int(style.get("hook_margin_v", 300))
+    ctay = int(style.get("cta_margin_v", 430))
+    ctaa = 8 if style.get("cta_pos", "bawah") == "atas" else 2
     hdr = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -237,8 +241,9 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Cap,{font},{csize},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,7,3,2,90,150,{cy},1
-Style: Hook,{font},90,&H00000000,&H00000000,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,18,0,8,90,90,300,1
+Style: Hook,{font},{hsize},&H00000000,&H00000000,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,18,0,8,90,90,{hy},1
 Style: Title,{font},70,&H00000000,&H00000000,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,16,0,8,90,90,230,1
+Style: CTA,{font},76,&H00000000,&H00000000,&H0000E5FF,&H0000E5FF,-1,0,0,0,100,100,0,0,3,20,0,{ctaa},90,90,{ctay},1
 Style: Big,{font},150,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,10,4,5,60,60,0,1
 
 [Events]
@@ -263,6 +268,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         hd = float(clip.get("hook_duration", 3.2))
         ev.append(("2", 0.0, min(hd, dur), "Hook",
                    pop + hook_text(clip["hook"], kws)))
+    cta = clip.get("cta")
+    if cta:   # ajakan di akhir klip (mis. keranjang kuning)
+        cd = float(cta.get("dur", 4.0))
+        bounce = (r"{\fscx60\fscy60\t(0,160,\fscx108\fscy108)"
+                  r"\t(160,260,\fscx100\fscy100)}")
+        ev.append(("4", max(dur - cd, 0), dur, "CTA",
+                   bounce + ass_color_esc(cta["text"]).upper()
+                   .replace("\n", r"\N")))
     for b in clip.get("big_text", []):   # teks besar tengah (reaksi)
         ev.append(("3", b["t"], b["t"] + b.get("dur", 1.0), "Big",
                    pop + ass_color_esc(b["text"]).upper()))
@@ -348,7 +361,13 @@ def render_clip(plan, clip, idx, words, out_dir, work):
             if w["w"].strip(".,?!").lower() == fx[0].lower():
                 w["w"] = fx[1]
 
-    # ---- efek (waktu = detik di klip jadi)
+    # ---- efek (waktu = detik di klip jadi; atau "src" = detik sumber)
+    for key in ("zooms", "shakes", "big_text", "sfx"):
+        for e in clip.get(key, []):
+            if "src" in e:
+                e["t"] = mapf(float(e["src"]))
+                if e["t"] is None:
+                    sys.exit(f"{key} src={e['src']} di luar segmen klip")
     zooms = list(clip.get("zooms", []))
     if not zooms and clip.get("auto_zoom", True) and words_out:
         t, k = 2.5, 0
@@ -421,6 +440,10 @@ def render_clip(plan, clip, idx, words, out_dir, work):
     if gl is not None:
         post.append(f"rgbashift=rh=14:bh=-14:enable='between(t,{gl:.2f},"
                     f"{gl + 0.18:.2f})'")
+    for c in clip.get("cover", []):   # tutup teks bawaan sumber (mis. judul)
+        post.append(f"drawbox=x={c['x']}:y={c['y']}:w={c['w']}:h={c['h']}:"
+                    f"color={c.get('color', 'white')}:t=fill:"
+                    f"enable='between(t,{c.get('from', 0)},{c.get('until', 3.2)})'")
     ass = os.path.join(work, f"clip{idx}.ass")
     write_ass(ass, clip, words_out, dur, style)
     post.append(f"ass='{ass}'")
@@ -442,6 +465,9 @@ def render_clip(plan, clip, idx, words, out_dir, work):
             sfx.append({"t": max(t - 0.25, 0), "type": "whoosh"})
         for s in shakes[:1]:
             sfx.append({"t": s["t"], "type": "boom"})
+        if clip.get("cta"):
+            sfx.append({"t": max(dur - float(clip["cta"].get("dur", 4.0)), 0),
+                        "type": "ding"})
     amix = ["[ac]"]
     k = 1
     for s in sfx:

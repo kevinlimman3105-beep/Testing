@@ -73,6 +73,23 @@ Waktu `segments` = detik di video sumber. Waktu efek (`zooms`, `shakes`,
 | `captions` | subtitle karaoke per kata | true |
 | `progress_bar` | bar kuning di atas | true |
 | `style.accent` | warna kata aktif: kuning, hijau, merah, biru, pink | kuning |
+| `cta` | `{"text":"CEK KERANJANG KUNING ↓","dur":4.5}` kotak kuning di akhir + ding | – |
+| `style.cta_pos` | `atas` / `bawah` | bawah |
+| `style.hook_size`, `hook_margin_v` | ukuran & jarak atas kotak hook | 90, 300 |
+| `cover` | `[{"x","y","w","h","until"}]` kotak putih menutup teks bawaan sumber | – |
+| efek `{"src": detik}` | posisi efek pakai detik **sumber**, otomatis dipetakan | – |
+
+## Pelajaran campaign
+
+- Sumber dari brand sering sudah bersubtitle + label produk: pakai
+  `captions: false`, `cut_silence: 0`, `grade: none`; tambahkan hook,
+  zoom di kalimat kunci, dan CTA saja.
+- Hook menimpa judul bawaan: lihat frame detik 1, lalu tutup sisanya
+  dengan `cover` supaya hook jadi satu kartu.
+- Cek rules: larangan angka (hindari segmen harga / "N varian"),
+  larangan AI editing (tanyakan ke user dulu), CTA keranjang kuning.
+- File Drive > 10 MB: unduh langsung lewat
+  `https://drive.usercontent.google.com/download?id=ID&export=download&confirm=t`.
 
 Aturan rasa: setiap efek harus punya alasan; per 30 dtk maksimal 2–4 zoom,
 1 shake, 1 flash, 3 SFX. Hard cut adalah default.
