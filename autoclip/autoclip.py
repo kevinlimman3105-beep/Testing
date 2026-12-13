@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""AutoClip: video panjang -> klip 9:16 dengan efek ala CapCut.
+
+Alur:
+  fetch       unduh link (YouTube/TikTok/dll) atau salin file lokal
+  transcribe  transkrip per kata (faster-whisper)
+  render      render klip dari plan.json (dibuat Claude)
+  qc          cek hasil (ffprobe + contact sheet)
+
+Contoh:
+  python3 autoclip/autoclip.py fetch "https://youtu.be/xxx" -w work
+  python3 autoclip/autoclip.py transcribe work/source.mp4
+  python3 autoclip/autoclip.py render work/plan.json
+"""
+import argparse
+import json
+import math
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+
+W, H, FPS = 1080, 1920, 30
+FONT = "Inter Black"
+ACCENT = {  # ASS &HBBGGRR
+    "kuning": "&H0000E5FF&",
+    "hijau": "&H0033FF66&",
+    "merah": "&H003030FF&",
+    "biru": "&H00FFB000&",
+    "pink": "&H00B469FF&",
+}
+
+
+def run(cmd, quiet=True):
+    p = subprocess.run(cmd, capture_output=quiet, text=True)
+    if p.returncode != 0:
+        tail = (p.stderr or "")[-3000:]
+        sys.exit(f"ffmpeg/command gagal:\n{' '.join(cmd)[:600]}\n{tail}")
+    return p.stdout if quiet else ""
+
+
+def probe(path):
+    out = run(["ffprobe", "-v", "error", "-print_format", "json",
+               "-show_streams", "-show_format", path])
+    return json.loads(out)
+
+
+def video_info(path):
+    d = probe(path)
+    v = next(s for s in d["streams"] if s["codec_type"] == "video")
+    has_a = any(s["codec_type"] == "audio" for s in d["streams"])
+    return int(v["width"]), int(v["height"]), float(d["format"]["duration"]), has_a
+
+
+# ---------------------------------------------------------------- fetch
+def cmd_fetch(a):
+    os.makedirs(a.work, exist_ok=True)
+    dst = os.path.join(a.work, "source.mp4")
+    if os.path.exists(a.src):
+        shutil.copy(a.src, dst)
+    else:
+        run(["yt-dlp", "-f", "bv*[height<=1080]+ba/b[height<=1080]/b",
+             "--merge-output-format", "mp4", "-o", dst, "--no-playlist",
+             a.src], quiet=False)
+    w, h, dur, _ = video_info(dst)
+    print(f"OK {dst} {w}x{h} {dur:.1f}s")
+
+
+# ----------------------------------------------------------- transcribe
+def fmt_ts(t):
+    return f"{int(t // 60):02d}:{t % 60:04.1f}"
+
+
+def cmd_transcribe(a):
+    from faster_whisper import WhisperModel
+    work = os.path.dirname(os.path.abspath(a.video))
+    wav = os.path.join(work, "audio16k.wav")
+    run(["ffmpeg", "-y", "-i", a.video, "-vn", "-ac", "1",
+         "-ar", "16000", wav])
+    import wave
+    import numpy as np
+    with wave.open(wav) as wf:   # baca sendiri: hindari bentrok versi PyAV
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), np.int16)
+    audio = pcm.astype(np.float32) / 32768.0
+    model = WhisperModel(a.model, device="cpu", compute_type="int8")
+    segs, info = model.transcribe(
+        audio, language=a.lang or None, word_timestamps=True,
+        vad_filter=True, beam_size=5)
+    words, lines = [], []
+    for s in segs:
+        lines.append({"s": round(s.start, 2), "e": round(s.end, 2),
+                      "text": s.text.strip()})
+        for w in s.words or []:
+            words.append({"w": w.word.strip(), "s": round(w.start, 2),
+                          "e": round(w.end, 2)})
+        print(f"[{fmt_ts(s.start)}] {s.text.strip()}", flush=True)
+    out = os.path.join(work, "transcript.json")
+    with open(out, "w") as f:
+        json.dump({"lang": info.language, "words": words,
+                   "segments": lines}, f, ensure_ascii=False)
+    with open(os.path.join(work, "transcript.txt"), "w") as f:
+        for l in lines:
+            f.write(f"[{fmt_ts(l['s'])}-{fmt_ts(l['e'])}] {l['text']}\n")
+    os.remove(wav)
+    print(f"OK {out} ({len(words)} kata, bahasa {info.language})")
+
+
+# ------------------------------------------------------------- planning
+def build_pieces(segments, words, cut_gap):
+    """Potong jeda > cut_gap detik (jump cut). Waktu = waktu sumber."""
+    pieces = []
+    for seg in segments:
+        S, E = float(seg["start"]), float(seg["end"])
+        ws = [w for w in words if w["s"] >= S - 0.05 and w["e"] <= E + 0.05]
+        if cut_gap <= 0 or len(ws) < 2:
+            pieces.append([S, E])
+            continue
+        cur = S
+        for w0, w1 in zip(ws, ws[1:]):
+            if w1["s"] - w0["e"] > cut_gap:
+                pieces.append([cur, min(w0["e"] + 0.12, E)])
+                cur = max(w1["s"] - 0.12, S)
+        pieces.append([cur, E])
+    merged = []
+    for p in pieces:
+        if merged and p[1] - p[0] < 0.35:
+            merged[-1][1] = p[1]
+        else:
+            merged.append(p)
+    return [p for p in merged if p[1] - p[0] > 0.1]
+
+
+def src_to_out(pieces):
+    offs, acc = [], 0.0
+    for s, e in pieces:
+        offs.append(acc)
+        acc += e - s
+
+    def f(t):
+        for (s, e), o in zip(pieces, offs):
+            if s - 0.01 <= t <= e + 0.01:
+                return o + min(max(t - s, 0), e - s)
+        return None
+    return f, acc
+
+
+# ------------------------------------------------------------ face crop
+_CASCADE = None
+
+
+def face_x(video, s, e, vw, vh):
+    """Median posisi-x wajah terbesar dalam rentang [s,e]; None jika tak ada."""
+    global _CASCADE
+    import cv2
+    if _CASCADE is None:
+        _CASCADE = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    cap = cv2.VideoCapture(video)
+    xs, n = [], 0
+    t = s + 0.2
+    step = max(0.5, (e - s) / 10)
+    while t < e:
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+        ok, fr = cap.read()
+        t += step
+        n += 1
+        if not ok:
+            continue
+        sc = 480 / fr.shape[1]
+        g = cv2.cvtColor(cv2.resize(fr, None, fx=sc, fy=sc),
+                         cv2.COLOR_BGR2GRAY)
+        fs = _CASCADE.detectMultiScale(g, 1.1, 6, minSize=(28, 28))
+        if len(fs):
+            x, y, w, h = max(fs, key=lambda r: r[2] * r[3])
+            xs.append((x + w / 2) / sc)
+    cap.release()
+    if n == 0 or len(xs) < max(1, n * 0.3):
+        return None
+    return statistics.median(xs)
+
+
+def piece_layout(video, pieces, layout, vw, vh):
+    """Kembalikan list (mode, crop_x) per potongan."""
+    cw = int(vh * 9 / 16) // 2 * 2
+    if vw / vh < 0.7:            # sumber sudah vertikal
+        return [("fill", 0)] * len(pieces)
+    res = []
+    for s, e in pieces:
+        if layout == "blur":
+            res.append(("blur", 0))
+            continue
+        if layout == "center":
+            res.append(("crop", (vw - cw) // 2))
+            continue
+        fx = face_x(video, s, e, vw, vh)
+        if fx is None:
+            res.append(("blur", 0) if layout == "auto" else
+                       ("crop", (vw - cw) // 2))
+        else:
+            x = int(min(max(fx - cw / 2, 0), vw - cw)) // 2 * 2
+            res.append(("crop", x))
+    # haluskan: potongan berurutan dgn posisi mirip pakai posisi sama
+    for i in range(1, len(res)):
+        if res[i][0] == res[i - 1][0] == "crop" and \
+                abs(res[i][1] - res[i - 1][1]) < vw * 0.06:
+            res[i] = res[i - 1]
+    return res
+
+
+# ------------------------------------------------------------------ ASS
+def ass_color_esc(t):
+    return t.replace("{", "(").replace("}", ")").replace("\\", "/")
+
+
+def ass_time(t):
+    t = max(t, 0)
+    h, r = divmod(t, 3600)
+    m, s = divmod(r, 60)
+    return f"{int(h)}:{int(m):02d}:{s:05.2f}"
+
+
+def write_ass(path, clip, words_out, dur, style):
+    acc = ACCENT.get(style.get("accent", "kuning"), ACCENT["kuning"])
+    # kotak putih: kata kunci butuh warna gelap supaya terbaca
+    box_acc = ACCENT.get(style.get("box_accent", "merah"), ACCENT["merah"])
+    font = style.get("font", FONT)
+    csize = int(style.get("caption_size", 92))
+    cy = int(style.get("caption_margin_v", 620))
+    hdr = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {W}
+PlayResY: {H}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Cap,{font},{csize},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,7,3,2,90,150,{cy},1
+Style: Hook,{font},90,&H00000000,&H00000000,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,18,0,8,90,90,300,1
+Style: Title,{font},70,&H00000000,&H00000000,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,16,0,8,90,90,230,1
+Style: Big,{font},150,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,10,4,5,60,60,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    ev = []
+    pop = r"{\fscx70\fscy70\t(0,140,\fscx104\fscy104)\t(140,220,\fscx100\fscy100)}"
+
+    def hook_text(txt, kw):
+        txt = ass_color_esc(txt).upper()
+        for k in kw:
+            k = k.upper()
+            txt = txt.replace(k, r"{\c" + box_acc + "}" + k +
+                              r"{\c&H00000000&}")
+        return txt.replace("\n", r"\N")
+
+    kws = clip.get("hook_keywords", [])
+    if clip.get("title"):     # judul tetap di atas sepanjang video
+        ev.append(("0", 0, dur, "Title",
+                   pop + hook_text(clip["title"], kws)))
+    elif clip.get("hook"):
+        hd = float(clip.get("hook_duration", 3.2))
+        ev.append(("2", 0.0, min(hd, dur), "Hook",
+                   pop + hook_text(clip["hook"], kws)))
+    for b in clip.get("big_text", []):   # teks besar tengah (reaksi)
+        ev.append(("3", b["t"], b["t"] + b.get("dur", 1.0), "Big",
+                   pop + ass_color_esc(b["text"]).upper()))
+
+    # subtitle karaoke per kata
+    if clip.get("captions", True) and words_out:
+        maxw = int(style.get("words_per_line", 3))
+        groups, g = [], []
+        for w in words_out:
+            brk = g and (len(g) >= maxw or w["s"] - g[-1]["e"] > 0.45 or
+                         g[-1]["w"][-1:] in ".,?!")
+            if brk:
+                groups.append(g)
+                g = []
+            g.append(w)
+        if g:
+            groups.append(g)
+        for gi, g in enumerate(groups):
+            gend = g[-1]["e"] + 0.25
+            if gi + 1 < len(groups):
+                gend = min(gend, groups[gi + 1][0]["s"])
+            for i, w in enumerate(g):
+                s = w["s"]
+                e = g[i + 1]["s"] if i + 1 < len(g) else gend
+                if e - s < 0.04:
+                    continue
+                parts = []
+                for j, x in enumerate(g):
+                    t = ass_color_esc(x["w"]).upper()
+                    if j == i:
+                        t = (r"{\c" + acc +
+                             r"\fscx112\fscy112\t(0,90,\fscx100\fscy100)}" +
+                             t + r"{\c&H00FFFFFF&\fscx100\fscy100}")
+                    parts.append(t)
+                ev.append(("1", s, e, "Cap", " ".join(parts)))
+    with open(path, "w") as f:
+        f.write(hdr)
+        for layer, s, e, st, tx in ev:
+            f.write(f"Dialogue: {layer},{ass_time(s)},{ass_time(e)},"
+                    f"{st},,0,0,0,,{tx}\n")
+
+
+# ------------------------------------------------------------------ SFX
+def make_sfx(work):
+    d = os.path.join(work, "sfx")
+    os.makedirs(d, exist_ok=True)
+    recipes = {
+        "whoosh": "anoisesrc=d=0.45:c=pink:a=0.6,highpass=f=300,"
+                  "lowpass=f=6000,afade=t=in:d=0.25,"
+                  "afade=t=out:st=0.25:d=0.2,volume=0.9",
+        "pop": "sine=f=1100:d=0.09,afade=t=out:st=0.02:d=0.07,volume=0.7",
+        "boom": "sine=f=55:d=0.5,afade=t=out:st=0.05:d=0.45,volume=1.6",
+        "ding": "sine=f=1760:d=0.35,afade=t=out:st=0.03:d=0.32,volume=0.5",
+    }
+    for k, r in recipes.items():
+        p = os.path.join(d, k + ".wav")
+        if not os.path.exists(p):
+            run(["ffmpeg", "-y", "-f", "lavfi", "-i", r, "-ac", "2",
+                 "-ar", "48000", p])
+    return d
+
+
+# ---------------------------------------------------------------- render
+def render_clip(plan, clip, idx, words, out_dir, work):
+    src = plan["source"]
+    vw, vh, vdur, has_a = video_info(src)
+    style = {**plan.get("style", {}), **clip.get("style", {})}
+    cut_gap = float(clip.get("cut_silence", style.get("cut_silence", 0.6)))
+    segs = clip["segments"]
+    pieces = build_pieces(segs, words, cut_gap)
+    pieces = [[max(0, s), min(vdur, e)] for s, e in pieces]
+    mapf, dur = src_to_out(pieces)
+    lay = piece_layout(src, pieces, clip.get("layout", "auto"), vw, vh)
+
+    # kata pada timeline hasil
+    words_out = []
+    for w in words:
+        a, b = mapf(w["s"]), mapf(w["e"])
+        if a is not None and b is not None and b > a:
+            words_out.append({"w": w["w"], "s": a, "e": b})
+    for fx in clip.get("fix_words", {}).items():   # koreksi nama/istilah
+        for w in words_out:
+            if w["w"].strip(".,?!").lower() == fx[0].lower():
+                w["w"] = fx[1]
+
+    # ---- efek (waktu = detik di klip jadi)
+    zooms = list(clip.get("zooms", []))
+    if not zooms and clip.get("auto_zoom", True) and words_out:
+        t, k = 2.5, 0
+        while t < dur - 2:
+            w = min(words_out, key=lambda x: abs(x["s"] - t))
+            zooms.append({"t": w["s"], "dur": 1.8,
+                          "scale": 1.14 if k % 2 == 0 else 1.09})
+            t = w["s"] + 5.5
+            k += 1
+    shakes = clip.get("shakes", [])
+    flashes = list(clip.get("flashes", []))
+    if clip.get("flash_on_jumps", True) and len(segs) > 1:
+        # tandai lompatan waktu antar segmen (Mode K)
+        for sg in segs[1:]:
+            ot = mapf(float(sg["start"]))
+            if ot is not None:
+                flashes.append(ot)
+    zterms = [f"{z.get('scale', 1.15) - 1:.3f}*clip((t-{z['t']:.2f})/0.12,0,1)"
+              f"*clip(({z['t'] + z.get('dur', 1.5):.2f}-t)/0.25,0,1)"
+              for z in zooms]
+    zterms += [f"0.07*between(t,{s['t'] - 0.05:.2f},{s['t'] + s.get('dur', 0.4) + 0.05:.2f})"
+               for s in shakes]
+    Z = "(1+" + "+".join(zterms) + ")" if zterms else "1"
+    shk = "+".join(f"between(t,{s['t']:.2f},{s['t'] + s.get('dur', 0.4):.2f})"
+                   for s in shakes) or "0"
+
+    # ---- filter graph
+    fc = []
+    cw = int(vh * 9 / 16) // 2 * 2
+    for i, ((s, e), (mode, x)) in enumerate(zip(pieces, lay)):
+        base = (f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS,"
+                f"fps={FPS},")
+        if mode == "crop":
+            fc.append(base + f"crop={cw}:{vh}:{x}:0,scale={W}:{H},"
+                      f"setsar=1[v{i}]")
+        elif mode == "fill":
+            fc.append(base + f"scale={W}:{H}:force_original_aspect_ratio="
+                      f"increase,crop={W}:{H},setsar=1[v{i}]")
+        else:  # kanvas blur
+            fc.append(base + f"split[a{i}][b{i}];"
+                      f"[a{i}]scale={W // 4}:{H // 4}:force_original_aspect_"
+                      f"ratio=increase,crop={W // 4}:{H // 4},gblur=sigma=8,"
+                      f"eq=brightness=-0.12:saturation=1.2,scale={W}:{H}[bg{i}];"
+                      f"[b{i}]scale={W}:-2[fg{i}];[bg{i}][fg{i}]overlay="
+                      f"(W-w)/2:(H-h)/2,setsar=1[v{i}]")
+        if has_a:
+            fc.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},"
+                      f"asetpts=PTS-STARTPTS,afade=t=in:d=0.02,"
+                      f"afade=t=out:st={max(e - s - 0.03, 0):.3f}:d=0.03[a{i}x]")
+        else:
+            fc.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{e - s:.3f}[a{i}x]")
+    n = len(pieces)
+    fc.append("".join(f"[v{i}][a{i}x]" for i in range(n)) +
+              f"concat=n={n}:v=1:a=1[vc][ac]")
+
+    post = [f"scale=w='trunc({W}*{Z}/2)*2':h='trunc({H}*{Z}/2)*2':eval=frame",
+            f"crop={W}:{H}:x='clip((iw-{W})/2+28*sin(t*47)*({shk}),0,iw-{W})'"
+            f":y='clip((ih-{H})/2+28*cos(t*53)*({shk}),0,ih-{H})'"]
+    grade = style.get("grade", "vivid")
+    if grade == "vivid":
+        post.append("eq=contrast=1.06:saturation=1.15,unsharp=5:5:0.5")
+    elif grade == "dark":
+        post.append("eq=contrast=1.1:saturation=0.9:brightness=-0.03,"
+                    "vignette=PI/5")
+    if flashes:
+        fl = "+".join(f"0.55*between(t,{t - 0.02:.2f},{t + 0.09:.2f})"
+                      for t in flashes)
+        post.append(f"eq=brightness='{fl}':eval=frame")
+    gl = clip.get("glitch")
+    if gl is not None:
+        post.append(f"rgbashift=rh=14:bh=-14:enable='between(t,{gl:.2f},"
+                    f"{gl + 0.18:.2f})'")
+    ass = os.path.join(work, f"clip{idx}.ass")
+    write_ass(ass, clip, words_out, dur, style)
+    post.append(f"ass='{ass}'")
+    fc.append("[vc]" + ",".join(post) + "[vp]")
+    if clip.get("progress_bar", style.get("progress_bar", True)):
+        fc.append(f"color=c=0xFFE500:s={W}x12:r={FPS}[bar];"
+                  f"[vp][bar]overlay=x='-W+W*t/{dur:.3f}':y=0:shortest=1[vo]")
+    else:
+        fc.append("[vp]null[vo]")
+
+    # ---- audio: SFX, musik, loudnorm
+    inputs = ["-i", src]
+    sfx_dir = make_sfx(work)
+    sfx = list(clip.get("sfx", []))
+    if not sfx and clip.get("auto_sfx", True):
+        if clip.get("hook") or clip.get("title"):
+            sfx.append({"t": 0.0, "type": "pop"})
+        for t in flashes[:2]:
+            sfx.append({"t": max(t - 0.25, 0), "type": "whoosh"})
+        for s in shakes[:1]:
+            sfx.append({"t": s["t"], "type": "boom"})
+    amix = ["[ac]"]
+    k = 1
+    for s in sfx:
+        inputs += ["-i", os.path.join(sfx_dir, s["type"] + ".wav")]
+        ms = int(max(s["t"], 0) * 1000)
+        fc.append(f"[{k}:a]adelay={ms}|{ms},volume={s.get('vol', 0.6)}[s{k}]")
+        amix.append(f"[s{k}]")
+        k += 1
+    music = clip.get("music", style.get("music"))
+    if music:
+        inputs += ["-stream_loop", "-1", "-i", music]
+        mv = clip.get("music_vol", style.get("music_vol", 0.08))
+        fc.append(f"[ac]asplit[ac1][ac2];[{k}:a]volume={mv},"
+                  f"aformat=channel_layouts=stereo[m];[m][ac2]"
+                  f"sidechaincompress=threshold=0.02:ratio=6:release=400[md]")
+        amix[0] = "[ac1]"
+        amix.append("[md]")
+    fc.append("".join(amix) + f"amix=inputs={len(amix)}:normalize=0:"
+              f"duration=first,loudnorm=I=-14:TP=-1.5:LRA=11,"
+              f"aresample=48000[ao]")
+
+    name = clip.get("name", f"Klip {idx}")
+    safe = "".join(c for c in name if c not in '/\\:*?"<>|').strip()
+    out = os.path.join(out_dir, f"{safe}.mp4")
+    gpath = os.path.join(work, f"clip{idx}.filter")
+    with open(gpath, "w") as f:
+        f.write(";\n".join(fc))
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+           *inputs, "-filter_complex_script", gpath,
+           "-map", "[vo]", "-map", "[ao]", "-t", f"{dur:.3f}",
+           "-c:v", "libx264", "-preset", style.get("preset", "veryfast"),
+           "-crf", "20", "-pix_fmt", "yuv420p", "-r", str(FPS),
+           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out]
+    run(cmd)
+    return out, dur, pieces, lay
+
+
+def cmd_render(a):
+    plan_path = os.path.abspath(a.plan)
+    with open(plan_path) as f:
+        plan = json.load(f)
+    base = os.path.dirname(plan_path)
+    for k in ("source", "transcript"):
+        if plan.get(k) and not os.path.isabs(plan[k]):
+            plan[k] = os.path.join(base, plan[k])
+    words = []
+    if plan.get("transcript") and os.path.exists(plan["transcript"]):
+        with open(plan["transcript"]) as f:
+            words = json.load(f)["words"]
+    out_dir = os.path.join(base, plan.get("out_dir", "out"))
+    work = os.path.join(base, ".render")
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(work, exist_ok=True)
+    only = set(a.only or [])
+    for i, clip in enumerate(plan["clips"], 1):
+        if only and i not in only:
+            continue
+        out, dur, pieces, lay = render_clip(plan, clip, i, words, out_dir, work)
+        modes = ",".join(sorted({m for m, _ in lay}))
+        print(f"OK {out}  {dur:.1f}s  {len(pieces)} potongan  layout={modes}",
+              flush=True)
+        if not a.no_qc:
+            qc(out)
+
+
+# -------------------------------------------------------------------- QC
+def qc(path):
+    w, h, dur, has_a = video_info(path)
+    sheet = os.path.splitext(path)[0] + " - QC.jpg"
+    run(["ffmpeg", "-y", "-i", path, "-vf",
+         f"fps={min(2, 24 / max(dur, 1)):.3f},scale=216:-2,tile=8x3",
+         "-frames:v", "1", "-q:v", "4", sheet])
+    loud = subprocess.run(
+        ["ffmpeg", "-i", path, "-af", "ebur128", "-f", "null", "-"],
+        capture_output=True, text=True).stderr
+    lufs = [l for l in loud.splitlines() if l.strip().startswith("I:")]
+    ok = (w, h) == (W, H) and has_a
+    print(f"   QC {'LULUS' if ok else 'CEK'}: {w}x{h}, {dur:.1f}s, "
+          f"audio={'ya' if has_a else 'TIDAK'}, "
+          f"loudness {lufs[-1].split()[1] if lufs else '?'} LUFS, "
+          f"sheet={sheet}")
+
+
+def cmd_qc(a):
+    for p in a.files:
+        qc(p)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawTextHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    p = sp.add_parser("fetch")
+    p.add_argument("src")
+    p.add_argument("-w", "--work", default="work")
+    p.set_defaults(fn=cmd_fetch)
+    p = sp.add_parser("transcribe")
+    p.add_argument("video")
+    p.add_argument("--model", default="small")
+    p.add_argument("--lang", default="id", help="kosongkan '' untuk auto")
+    p.set_defaults(fn=cmd_transcribe)
+    p = sp.add_parser("render")
+    p.add_argument("plan")
+    p.add_argument("--only", type=int, nargs="*")
+    p.add_argument("--no-qc", action="store_true")
+    p.set_defaults(fn=cmd_render)
+    p = sp.add_parser("qc")
+    p.add_argument("files", nargs="+")
+    p.set_defaults(fn=cmd_qc)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

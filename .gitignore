@@ -1,0 +1,5 @@
+work/
+__pycache__/
+*.mp4
+*.wav
+.render/
