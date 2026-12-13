@@ -62,7 +62,7 @@ Waktu `segments` = detik di video sumber. Waktu efek (`zooms`, `shakes`,
 | `layout` | `auto` (wajah→crop, tanpa wajah→kanvas blur), `face`, `blur`, `center` | `auto` |
 | `hook` / `title` | teks kotak putih di atas; `hook` 0–3 dtk, `title` sepanjang klip | – |
 | `cut_silence` | potong jeda lebih dari N detik (jump cut); 0 = mati | 0.6 |
-| `zooms` | zoom hentak; kosong + `auto_zoom` = zoom tiap ±5,5 dtk | auto |
+| `zooms` | zoom; kosong + `auto_zoom` = zoom di kata yang ditekankan | auto |
 | `shakes` | guncang ≤0,5 dtk (teriakan, benturan) | – |
 | `flashes` | flash putih (lompatan waktu) | – |
 | `glitch` | 1 detik RGB split | – |
@@ -93,12 +93,17 @@ Waktu `segments` = detik di video sumber. Waktu efek (`zooms`, `shakes`,
 
 ### Mode halus (default `style.smooth: true`)
 
-- Zoom memakai kurva smoothstep (`0,35 dtk` masuk, `0,45 dtk` keluar)
-- Zoom otomatis jatuh di kata yang ditekankan (awal kalimat setelah
-  jeda, kata panjang, `?`/`!`), jaraknya tidak seragam (4–9 dtk)
+- Zoom memakai kurva smoothstep (`0,45 dtk` masuk, `0,5 dtk` keluar)
+- Pergantian adegan di sumber dideteksi otomatis (b-roll bawaan).
+  Zoom yang dekat potongan **ditahan lalu reset tepat di potongan**;
+  zoom yang terlalu mepet potongan dilewati
+- Zoom otomatis jatuh di kata yang ditekankan (awal kalimat, kata
+  panjang, `?`/`!`), jarak 5–9 dtk tidak seragam, rentang sepi >10 dtk diisi
 - Jump cut di dalam satu segmen: framing selang-seling 100%/106%
-- Dorongan kamera pelan `style.drift` (default 0.025) per potongan
-- Flash = dip putih lembut, guncang meredam, hook/CTA memudar
+- Dorongan kamera pelan `style.drift` (default 0.025) per **shot**
+- Flash = dip putih lembut, guncang meredam, hook masuk/keluar memudar
+- Subtitle: grup kata fade 70 ms; fade audio sambungan 12–18 ms
+- SFX tipis (pop 0.28, whoosh 0.3, ding 0.32, boom 0.45)
 - `style.smooth: false` mengembalikan gaya "punchy" lama
 
 Aturan rasa: setiap efek harus punya alasan; per 30 dtk maksimal 2–4 zoom,

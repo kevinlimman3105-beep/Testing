@@ -22,6 +22,7 @@ import subprocess
 import sys
 
 W, H, FPS = 1080, 1920, 30
+SFX_VOL = {"whoosh": 0.3, "pop": 0.28, "ding": 0.32, "boom": 0.45}
 FONT = "Inter Black"
 ACCENT = {  # ASS &HBBGGRR
     "kuning": "&H0000E5FF&",
@@ -208,6 +209,23 @@ def piece_layout(video, pieces, layout, vw, vh):
     return res
 
 
+# ---------------------------------------------------------- scene cuts
+def scene_cuts(video, segments, thr=0.3):
+    """Detik sumber tempat adegan berganti (potongan b-roll bawaan)."""
+    import re
+    cuts = []
+    for sg in segments:
+        s, e = float(sg["start"]), float(sg["end"])
+        p = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-ss", f"{s:.3f}", "-t", f"{e - s:.3f}",
+             "-i", video, "-vf", f"scale=160:-2,select='gt(scene,{thr})',"
+             "showinfo", "-an", "-f", "null", "-"],
+            capture_output=True, text=True).stderr
+        for m in re.finditer(r"pts_time:([0-9.]+)", p):
+            cuts.append(s + float(m.group(1)))
+    return cuts
+
+
 # --------------------------------------------------------------- easing
 def ease(x, smooth=True):
     """clip(x,0,1), dihaluskan smoothstep agar gerak tidak patah."""
@@ -215,33 +233,51 @@ def ease(x, smooth=True):
     return f"({c}*{c}*(3-2*{c}))" if smooth else c
 
 
-def emphasis_zooms(words, dur):
-    """Zoom di kata yang ditekankan: awal kalimat setelah jeda,
-    kata panjang, atau tanda seru/tanya. Jarak 4-9 dtk, tidak seragam."""
-    cands = []
-    for i, w in enumerate(words):
-        gap = w.get("gap", w["s"] - words[i - 1]["e"] if i else 0)
+def emphasis_zooms(words, dur, cuts=()):
+    """Zoom di kata yang ditekankan, jarak 4-9 dtk dan tidak seragam.
+    Sinyal: awal kalimat (setelah titik/koma atau jeda), kata panjang,
+    tanda seru/tanya. Hindari 0,8 dtk sebelum potongan."""
+    def near_cut(t):
+        return any(0 <= c - t < 0.8 for c in cuts)
+
+    def score(i, w):
         txt = w["w"].strip()
-        score = (2 if gap > 0.35 else 0) + (1 if len(txt) >= 6 else 0) + \
-            (2 if txt[-1:] in "!?" else 0)
-        if 2.0 < w["s"] < dur - 2.5 and score >= 2:
-            cands.append((score, w["s"]))
-    out, last = [], -99.0
-    for k, (sc, t) in enumerate(sorted(cands, key=lambda c: c[1])):
-        need = 4.0 + (k % 3) * 1.7      # 4,0 / 5,7 / 7,4 dtk
+        prev = words[i - 1]["w"].strip() if i else "."
+        sc = 0
+        sc += 2 if w.get("gap", 0) > 0.3 or prev[-1:] in ".,?!" else 0
+        sc += 1 if len(txt.strip(".,?!")) >= 6 else 0
+        sc += 2 if txt[-1:] in "!?" else 0
+        return sc
+
+    cands = [(score(i, w), w["s"]) for i, w in enumerate(words)
+             if 2.0 < w["s"] < dur - 2.5 and not near_cut(w["s"])]
+    out, last, k = [], -99.0, 0
+    for sc, t in sorted(cands, key=lambda c: c[1]):
+        if sc < 2:
+            continue
+        need = 5.0 + (k % 3) * 1.8          # 5,0 / 6,8 / 8,6 dtk
         if t - last >= need:
-            out.append({"t": t - 0.1, "dur": 1.6 + (k % 2) * 0.8,
-                        "scale": (1.08, 1.13, 1.1)[len(out) % 3]})
-            last = t
-    # isi rentang sepi > 9 dtk dengan kata terpanjang di rentang itu
-    marks = [1.5] + [z["t"] for z in out] + [dur - 2.5]
-    for a_, b_ in zip(marks, marks[1:]):
-        if b_ - a_ > 9:
-            pool = [w for w in words if a_ + 3.5 < w["s"] < b_ - 3.5]
-            if pool:
-                w = max(pool, key=lambda x: len(x["w"].strip(".,?!")))
-                out.append({"t": w["s"] - 0.1, "dur": 2.0, "scale": 1.09})
-    return sorted(out, key=lambda z: z["t"])
+            out.append(t)
+            last, k = t, k + 1
+    # isi rentang sepi > 10 dtk berulang dengan kandidat terbaik
+    changed = True
+    while changed:
+        changed = False
+        marks = [0.5] + sorted(out) + [dur - 1.5]
+        for a_, b_ in zip(marks, marks[1:]):
+            if b_ - a_ > 10:
+                pool = [(sc, t) for sc, t in cands if a_ + 4.5 < t < b_ - 4.5]
+                if pool:
+                    mid = (a_ + b_) / 2
+                    sc, t = max(pool, key=lambda c: (c[0], -abs(c[1] - mid)))
+                    out.append(t)
+                    changed = True
+                    break
+    res = []
+    for n, t in enumerate(sorted(out)):
+        res.append({"t": t - 0.1, "dur": (1.6, 2.4, 2.0)[n % 3],
+                    "scale": (1.08, 1.12, 1.1)[n % 3]})
+    return res
 
 
 # ------------------------------------------------------------------ ASS
@@ -302,8 +338,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                    pop + hook_text(clip["title"], kws)))
     elif clip.get("hook"):
         hd = float(clip.get("hook_duration", 3.2))
+        soft = r"{\fad(90,220)\fscx88\fscy88\t(0,260,0.6,\fscx100\fscy100)}"
         ev.append(("2", 0.0, min(hd, dur), "Hook",
-                   r"{\fad(0,200)}" + pop + hook_text(clip["hook"], kws)))
+                   soft + hook_text(clip["hook"], kws)))
     cta = clip.get("cta")
     if cta:   # ajakan di akhir klip (mis. keranjang kuning)
         cd = float(cta.get("dur", 4.0))
@@ -346,7 +383,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                              r"\fscx106\fscy106\t(0,120,\fscx100\fscy100)}" +
                              t + r"{\c&H00FFFFFF&\fscx100\fscy100}")
                     parts.append(t)
-                ev.append(("1", s, e, "Cap", " ".join(parts)))
+                fin = 70 if i == 0 else 0
+                fout = 70 if i + 1 == len(g) else 0
+                fad = r"{\fad(%d,%d)}" % (fin, fout) if fin or fout else ""
+                ev.append(("1", s, e, "Cap", fad + " ".join(parts)))
     with open(path, "w") as f:
         f.write(hdr)
         for layer, s, e, st, tx in ev:
@@ -409,8 +449,6 @@ def render_clip(plan, clip, idx, words, out_dir, work):
                 if e["t"] is None:
                     sys.exit(f"{key} src={e['src']} di luar segmen klip")
     zooms = list(clip.get("zooms", []))
-    if not zooms and clip.get("auto_zoom", True) and words_out:
-        zooms = emphasis_zooms(words_out, dur)
     shakes = clip.get("shakes", [])
     flashes = list(clip.get("flashes", []))
     if clip.get("flash_on_jumps", True) and len(segs) > 1:
@@ -420,11 +458,34 @@ def render_clip(plan, clip, idx, words, out_dir, work):
             if ot is not None:
                 flashes.append(ot)
     smooth = style.get("smooth", True)
-    rin, rout = (0.35, 0.45) if smooth else (0.12, 0.25)
-    zterms = [f"{z.get('scale', 1.15) - 1:.3f}*"
-              + ease(f"(t-{z['t']:.2f})/{rin}", smooth) + "*"
-              + ease(f"({z['t'] + z.get('dur', 1.5):.2f}-t)/{rout}", smooth)
-              for z in zooms]
+    rin, rout = (0.45, 0.5) if smooth else (0.12, 0.25)
+    # semua titik potong di timeline hasil: sambungan potongan + adegan sumber
+    cuts, acc = [], 0.0
+    for a_, b_ in pieces[:-1]:
+        acc += b_ - a_
+        cuts.append(acc)
+    if smooth:
+        for c in scene_cuts(src, segs):
+            oc = mapf(c)
+            if oc is not None and 0.3 < oc < dur - 0.3:
+                cuts.append(oc)
+    cuts = sorted(set(round(c, 3) for c in cuts))
+    if not zooms and clip.get("auto_zoom", True) and words_out:
+        zooms = emphasis_zooms(words_out, dur, cuts if smooth else ())
+    zterms = []
+    for z in zooms:
+        t0, sc = z["t"], z.get("scale", 1.15) - 1
+        t1 = t0 + z.get("dur", 1.5)
+        nxt = next((c for c in cuts if c > t0), None)
+        if smooth and nxt is not None and nxt - t0 < rin + 0.25:
+            continue        # terlalu mepet potongan: lewati, tidak dipaksa
+        if smooth and nxt is not None and nxt <= t1 + rout + 1.2:
+            # tahan zoom lalu kembali normal tepat di potongan (natural)
+            zterms.append(f"{sc:.3f}*" + ease(f"(t-{t0:.2f})/{rin}") +
+                          f"*between(t,{t0:.2f},{nxt - 0.001:.3f})")
+        else:
+            zterms.append(f"{sc:.3f}*" + ease(f"(t-{t0:.2f})/{rin}", smooth)
+                          + "*" + ease(f"({t1:.2f}-t)/{rout}", smooth))
     zterms += [(f"0.06*" + ease(f"(t-{s['t'] - 0.1:.2f})/0.1", smooth) + "*"
                 + ease(f"({s['t'] + s.get('dur', 0.4) + 0.25:.2f}-t)/0.25", smooth))
                if smooth else
@@ -444,11 +505,15 @@ def render_clip(plan, clip, idx, words, out_dir, work):
         for (o0, o1), sg in zip(offs, seg_of):
             alt = alt + 1 if sg == prev else 0
             prev = sg
-            if len(pieces) <= 60:
-                push = float(style.get("drift", 0.025))
-                zterms.append(f"between(t,{o0:.3f},{o1:.3f})*("
-                              f"{0.06 if alt % 2 else 0}+"
-                              f"{push}*(t-{o0:.3f})/{max(o1 - o0, 0.1):.3f})")
+            if alt % 2 and len(pieces) <= 60:
+                zterms.append(f"0.06*between(t,{o0:.3f},{o1 - 0.001:.3f})")
+        push = float(style.get("drift", 0.025))
+        shots = [0.0] + cuts + [dur]
+        if push and len(shots) <= 80:
+            for a_, b_ in zip(shots, shots[1:]):
+                if b_ - a_ > 0.5:
+                    zterms.append(f"between(t,{a_:.3f},{b_ - 0.001:.3f})*"
+                                  f"{push}*(t-{a_:.3f})/{b_ - a_:.3f}")
     Z = "(1+" + "+".join(zterms) + ")" if zterms else "1"
     shk = "+".join(f"between(t,{s['t']:.2f},{s['t'] + s.get('dur', 0.4):.2f})"
                    for s in shakes) or "0"
@@ -474,8 +539,8 @@ def render_clip(plan, clip, idx, words, out_dir, work):
                       f"(W-w)/2:(H-h)/2,setsar=1[v{i}]")
         if has_a:
             fc.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},"
-                      f"asetpts=PTS-STARTPTS,afade=t=in:d=0.04,"
-                      f"afade=t=out:st={max(e - s - 0.05, 0):.3f}:d=0.05[a{i}x]")
+                      f"asetpts=PTS-STARTPTS,afade=t=in:d=0.012,"
+                      f"afade=t=out:st={max(e - s - 0.018, 0):.3f}:d=0.018[a{i}x]")
         else:
             fc.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{e - s:.3f}[a{i}x]")
     n = len(pieces)
@@ -543,7 +608,7 @@ def render_clip(plan, clip, idx, words, out_dir, work):
     for s in sfx:
         inputs += ["-i", os.path.join(sfx_dir, s["type"] + ".wav")]
         ms = int(max(s["t"], 0) * 1000)
-        fc.append(f"[{k}:a]adelay={ms}|{ms},volume={s.get('vol', 0.6)}[s{k}]")
+        fc.append(f"[{k}:a]adelay={ms}|{ms},volume={s.get('vol', SFX_VOL.get(s['type'], 0.4))}[s{k}]")
         amix.append(f"[s{k}]")
         k += 1
     music = clip.get("music", style.get("music"))
