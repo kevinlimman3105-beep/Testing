@@ -77,6 +77,9 @@ Waktu `segments` = detik di video sumber. Waktu efek (`zooms`, `shakes`,
 | `style.cta_pos` | `atas` / `bawah` | bawah |
 | `style.hook_size`, `hook_margin_v` | ukuran & jarak atas kotak hook | 90, 300 |
 | `cover` | `[{"x","y","w","h","until"}]` kotak putih menutup teks bawaan sumber | – |
+| `lines` | `[{"src":39,"text":"BELI DI SHOPEE","hl":"SHOPEE","dur":1.9}]` lirik/teks tengah | – |
+| `style.split_scenes` | layout dipilih per shot (crop/blur), cocok untuk MV | false |
+| `style.beat_pulse`, `beat_every` | zoom kecil di ketukan (deteksi BPM otomatis), mis. 0.035 tiap 4 ketukan | 0 |
 | efek `{"src": detik}` | posisi efek pakai detik **sumber**, otomatis dipetakan | – |
 
 ## Pelajaran campaign

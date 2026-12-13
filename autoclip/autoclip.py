@@ -174,7 +174,8 @@ def face_x(video, s, e, vw, vh):
         fs = _CASCADE.detectMultiScale(g, 1.1, 6, minSize=(28, 28))
         if len(fs):
             x, y, w, h = max(fs, key=lambda r: r[2] * r[3])
-            xs.append((x + w / 2) / sc)
+            if w / g.shape[1] >= 0.075:     # abaikan wajah kecil (shot lebar)
+                xs.append((x + w / 2) / sc)
     cap.release()
     if n == 0 or len(xs) < max(1, n * 0.3):
         return None
@@ -207,6 +208,32 @@ def piece_layout(video, pieces, layout, vw, vh):
                 abs(res[i][1] - res[i - 1][1]) < vw * 0.06:
             res[i] = res[i - 1]
     return res
+
+
+# ---------------------------------------------------------------- beats
+def detect_beats(video, start, end):
+    """Perkiraan detik ketukan (sumber) di rentang [start,end].
+    Onset dari energi bass, tempo lewat autokorelasi 70-180 BPM."""
+    import numpy as np
+    sr, hop = 11025, 110            # ~100 frame/detik
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t",
+         f"{end - start:.3f}", "-i", video, "-ac", "1", "-ar", str(sr),
+         "-af", "lowpass=f=180", "-f", "s16le", "-"],
+        capture_output=True).stdout
+    x = np.frombuffer(raw, np.int16).astype(np.float32)
+    if len(x) < sr * 3:
+        return []
+    n = len(x) // hop
+    env = np.sqrt((x[:n * hop].reshape(n, hop) ** 2).mean(1) + 1e-9)
+    on = np.maximum(np.diff(np.log(env), prepend=np.log(env[0])), 0)
+    on = np.convolve(on, np.ones(3) / 3, mode="same")
+    fps = sr / hop
+    ac = np.correlate(on - on.mean(), on - on.mean(), "full")[n - 1:]
+    lo, hi = int(fps * 60 / 180), int(fps * 60 / 70)
+    lag = lo + int(np.argmax(ac[lo:hi]))
+    phase = max(range(lag), key=lambda p: on[p::lag].sum())
+    return [start + i / fps for i in range(phase, n, lag)]
 
 
 # ---------------------------------------------------------- scene cuts
@@ -349,6 +376,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ev.append(("4", max(dur - cd, 0), dur, "CTA",
                    r"{\fad(120,0)}" + bounce + ass_color_esc(cta["text"]).upper()
                    .replace("\n", r"\N")))
+    for ln in clip.get("lines", []):     # lirik / teks baris manual
+        hl = ln.get("hl")
+        txt = ass_color_esc(ln["text"]).upper()
+        if hl:
+            txt = txt.replace(hl.upper(), r"{\c" + acc + "}" + hl.upper()
+                              + r"{\c&H00FFFFFF&}")
+        ev.append(("1", ln["t"], ln["t"] + ln.get("dur", 2.0), "Cap",
+                   r"{\fad(90,120)\fscx92\fscy92"
+                   r"\t(0,200,0.6,\fscx100\fscy100)}" + txt))
     for b in clip.get("big_text", []):   # teks besar tengah (reaksi)
         ev.append(("3", b["t"], b["t"] + b.get("dur", 1.0), "Big",
                    pop + ass_color_esc(b["text"]).upper()))
@@ -422,6 +458,13 @@ def render_clip(plan, clip, idx, words, out_dir, work):
     cut_gap = float(clip.get("cut_silence", style.get("cut_silence", 0.6)))
     segs = clip["segments"]
     pieces = build_pieces(segs, words, cut_gap)
+    if style.get("split_scenes"):
+        sc_ = scene_cuts(src, segs)
+        split = []
+        for a_, b_ in pieces:
+            pts = [a_] + [c for c in sc_ if a_ + 0.4 < c < b_ - 0.4] + [b_]
+            split += [[p, q] for p, q in zip(pts, pts[1:])]
+        pieces = split
     pieces = [[max(0, s), min(vdur, e)] for s, e in pieces]
     mapf, dur = src_to_out(pieces)
     lay = piece_layout(src, pieces, clip.get("layout", "auto"), vw, vh)
@@ -442,7 +485,7 @@ def render_clip(plan, clip, idx, words, out_dir, work):
                 w["w"] = fx[1]
 
     # ---- efek (waktu = detik di klip jadi; atau "src" = detik sumber)
-    for key in ("zooms", "shakes", "big_text", "sfx"):
+    for key in ("zooms", "shakes", "big_text", "sfx", "lines"):
         for e in clip.get(key, []):
             if "src" in e:
                 e["t"] = mapf(float(e["src"]))
@@ -491,6 +534,16 @@ def render_clip(plan, clip, idx, words, out_dir, work):
                if smooth else
                f"0.07*between(t,{s['t'] - 0.05:.2f},{s['t'] + s.get('dur', 0.4) + 0.05:.2f})"
                for s in shakes]
+    beat = style.get("beat_pulse")       # mis. 0.04 = denyut 4%
+    if beat:
+        every = int(style.get("beat_every", 4))
+        bts = []
+        for sg in segs:
+            bb = detect_beats(src, float(sg["start"]), float(sg["end"]))
+            bts += [mapf(b) for b in bb[::every]]
+        for bt in [b for b in bts if b is not None and b < dur - 0.3]:
+            zterms.append(f"{float(beat):.3f}*" + ease(f"(t-{bt - 0.06:.3f})/0.06")
+                          + "*" + ease(f"({bt + 0.45:.3f}-t)/0.39"))
     # jump cut di dalam satu segmen: selang-seling framing 100%/106%
     # (cara editor menyamarkan potongan jeda) + dorongan kamera pelan
     if smooth:
