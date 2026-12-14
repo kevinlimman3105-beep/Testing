@@ -1,0 +1,50 @@
+name: forex-uji-coba
+
+# Bot uji coba sinyal EURUSD (lihat forex/forex_bot.py). Tiap jam, 5 menit setelah candle 1H close.
+# Tidak pernah membuka order. Matikan dengan "enabled": false di forex/config.json.
+on:
+  schedule:
+    - cron: "5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Kirim pesan tes ke Telegram"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: forex
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Scan EURUSD
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ inputs.test }}" = "true" ]; then
+            python3 -I forex/forex_bot.py --test
+          else
+            python3 -I forex/forex_bot.py
+          fi
+      - name: Simpan state
+        run: |
+          if [ -n "$(git status --porcelain forex/)" ]; then
+            git config user.name "forex-bot"
+            git config user.email "forex-bot@users.noreply.github.com"
+            git add forex/state.json forex/hasil.csv 2>/dev/null || true
+            git commit -m "forex: update state" || exit 0
+            git pull --rebase -q
+            git push
+          fi

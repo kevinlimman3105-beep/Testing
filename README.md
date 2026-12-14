@@ -34,3 +34,11 @@ Minta revisi dengan bahasa biasa: "subtitle lebih besar",
 - Bukan aplikasi CapCut, tapi efek yang tampilannya mirip.
 - Link YouTube/TikTok diblokir jaringan cloud; pakai Google Drive.
 - Detail teknis untuk Claude ada di `CLAUDE.md`.
+
+## Bot uji coba forex EURUSD (`forex/`)
+
+Terpisah dari AutoClip. GitHub Actions `forex-uji-coba` scan EURUSD tiap jam
+dan mengirim sinyal mean reversion + London breakout ke Telegram (risiko 0,25%,
+akun Exness Cent). Hasil tiap trade dicatat di `forex/hasil.csv`.
+Butuh Secrets `TELEGRAM_BOT_TOKEN` dan `TELEGRAM_CHAT_ID`.
+Matikan: `"enabled": false` di `forex/config.json`.
