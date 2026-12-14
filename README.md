@@ -41,4 +41,4 @@ Terpisah dari AutoClip. GitHub Actions `forex-uji-coba` scan EURUSD tiap jam
 dan mengirim sinyal mean reversion + London breakout ke Telegram (risiko 0,25%,
 akun Exness Cent). Sinyal baru hanya dikirim mulai `jam_mulai_wib` (17.00 WIB) sampai 24.00. Hasil tiap trade dicatat di `forex/hasil.csv`.
 Butuh Secrets `TELEGRAM_BOT_TOKEN` dan `TELEGRAM_CHAT_ID`.
-Matikan: `"enabled": false` di `forex/config.json`.
+**Status: DIMATIKAN 14 Des 2026** (`"enabled": false`), diganti XAUUSDT Binance di repo sinyal-bot.

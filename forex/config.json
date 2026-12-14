@@ -1,5 +1,5 @@
 {
-  "enabled": true,
+  "enabled": false,
   "account": "cent",
   "balance_usd": 100,
   "risk_pct": 0.0025,
