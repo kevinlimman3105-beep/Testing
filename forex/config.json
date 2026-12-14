@@ -4,5 +4,6 @@
   "balance_usd": 100,
   "risk_pct": 0.0025,
   "fx": 16600,
-  "evaluasi": "akhir Januari 2027"
+  "evaluasi": "akhir Januari 2027",
+  "jam_mulai_wib": 17
 }

@@ -62,6 +62,11 @@ def forex_open(t):
     return not ((d.weekday() == 4 and d.hour >= 21) or d.weekday() == 5 or (d.weekday() == 6 and d.hour < 22))
 
 
+def jam_aktif(t, cfg):
+    """Sinyal baru hanya dikirim mulai config jam_mulai_wib (default 0 = 24 jam) sampai 24:00 WIB."""
+    return time.gmtime(t + WIB).tm_hour >= int(cfg.get("jam_mulai_wib", 0))
+
+
 def fetch(now):
     req = urllib.request.Request(URL, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=20) as r:
@@ -238,7 +243,10 @@ def scan(dry):
     ind = indicators(c)
     i = len(c) - 1
     last = c[i]
-    fresh = now - (last["t"] + 3600) < 2 * 3600 and forex_open(now)
+    aktif = jam_aktif(now, cfg)
+    if not aktif:
+        print(f"di luar jam aktif (mulai {cfg.get('jam_mulai_wib', 0)}:00 WIB): sinyal baru tidak dikirim")
+    fresh = now - (last["t"] + 3600) < 2 * 3600 and forex_open(now) and aktif
     # 2) mean reversion (maks 1 posisi MR)
     if fresh and not any(r["strat"] == "MR" for r in keep):
         side = 0
@@ -261,8 +269,16 @@ def scan(dry):
         asia = [k for k in c if utc(k["t"]).date() == d.date() and utc(k["t"]).hour < 7]
         if len(asia) >= 6 and asia[-1]["t"] == int(datetime(d.year, d.month, d.day, 6, tzinfo=timezone.utc).timestamp()):
             hi, lo = max(k["h"] for k in asia), min(k["l"] for k in asia)
-            state["sent"][key] = now; changed = True
             day7 = int(datetime(d.year, d.month, d.day, 7, tzinfo=timezone.utc).timestamp())
+            if not aktif:
+                hi = None                                   # tunggu jam aktif, belum ditandai terkirim
+            elif any(k["h"] > hi or k["l"] < lo for k in c if k["t"] >= day7):
+                print("LB: range Asia sudah tembus sebelum jam aktif, sinyal dilewati")
+                state["sent"][key] = now; changed = True; hi = None
+        else:
+            hi = None
+        if hi is not None:
+            state["sent"][key] = now; changed = True
             send(card_lb(hi, lo, cfg), dry)
             rec = dict(strat="LB", label="London breakout", dir="-", hi=hi, lo=lo, t_from=day7, t_in=day7)
             if not track(rec, c, now, cfg, dry):
